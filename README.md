@@ -42,4 +42,8 @@ npm run dev
 
 ## GitHub Pages-д байршуулах
 
-`main` салбар руу push хийх бүрт `.github/workflows/deploy.yml` апп-ыг static хэлбэрээр build хийж GitHub Pages-д байршуулна. Анх удаа репоны **Settings → Pages → Build and deployment → Source** хэсгийг **GitHub Actions** болгох шаардлагатай.
+```bash
+npm run deploy
+```
+
+Энэ команд туршилтыг ажиллуулж, апп-ыг static хэлбэрээр build хийгээд `gh-pages` салбар руу push хийнэ. Репоны **Settings → Pages → Build and deployment** хэсэгт **Source: Deploy from a branch**, **Branch: `gh-pages` / (root)** гэж тохируулсан байх ёстой (нэг удаа).
