@@ -1,9 +1,10 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { ChangeEvent, DragEvent } from "react";
 import { parseSrt, serializeSrt, type SubtitleCue } from "@/lib/srt";
 import type { TranslationTone } from "@/lib/prompt";
+import { translateCues, TranslationError } from "@/lib/translate";
 
 const BATCH_SIZE = 60;
 
@@ -15,13 +16,19 @@ interface TranslationBatch {
   error?: string;
 }
 
-interface TranslationResponse {
-  translations: Array<{ id: number; text: string }>;
-}
+// Errors that retrying right away cannot fix.
+const FATAL_CODES = new Set<string>([
+  "MISSING_API_KEY",
+  "INVALID_API_KEY",
+  "DAILY_LIMIT",
+  "MODEL_NOT_FOUND",
+]);
+const MAX_RATE_LIMIT_WAITS = 10;
+// The key lives only in this browser's localStorage; it is never part of the site or repo.
+const API_KEY_STORAGE = "subtitle.geminiApiKey";
 
-interface TranslationError {
-  error?: string;
-  code?: string;
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function getBatchCues(cues: SubtitleCue[], start: number): SubtitleCue[] {
@@ -34,6 +41,17 @@ export default function Home() {
   const [batches, setBatches] = useState<TranslationBatch[]>([]);
   const [translations, setTranslations] = useState<Record<number, string>>({});
   const [tone, setTone] = useState<TranslationTone>("softened");
+  const [apiKey, setApiKey] = useState("");
+
+  useEffect(() => {
+    setApiKey(localStorage.getItem(API_KEY_STORAGE) ?? "");
+  }, []);
+
+  function updateApiKey(value: string) {
+    setApiKey(value);
+    if (value.trim()) localStorage.setItem(API_KEY_STORAGE, value.trim());
+    else localStorage.removeItem(API_KEY_STORAGE);
+  }
   const [movieContext, setMovieContext] = useState("");
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -99,50 +117,32 @@ export default function Home() {
       .slice(Math.max(0, batch.start - 8), batch.start)
       .map((cue) => cue.text);
     let lastError = "Багцыг орчуулахад алдаа гарлаа.";
+    let rateLimitWaits = 0;
 
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        const response = await fetch("/api/translate", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            cues: inputCues,
-            context,
-            tone,
-            movieContext,
-          }),
-        });
-        const result = (await response.json()) as
-          | TranslationResponse
-          | TranslationError;
-        if (!response.ok) {
-          if ("code" in result && result.code === "MISSING_API_KEY") {
-            lastError = result.error ?? "ANTHROPIC_API_KEY тохируулаагүй байна.";
+        let result;
+        try {
+          result = await translateCues({ apiKey, cues: inputCues, context, tone, movieContext });
+        } catch (error) {
+          if (!(error instanceof TranslationError)) throw error;
+          if (FATAL_CODES.has(error.code)) {
+            lastError = error.message;
             break;
           }
-          throw new Error("error" in result ? result.error : undefined);
-        }
-        if (!("translations" in result) || result.translations.length !== inputCues.length) {
-          throw new Error("Орчуулгын хариу бүрэн бус байна.");
-        }
-        const expectedIds = new Set(inputCues.map(({ id }) => id));
-        const nextTranslations: Record<number, string> = {};
-        for (const item of result.translations) {
-          if (
-            !expectedIds.has(item.id) ||
-            typeof item.text !== "string" ||
-            !item.text.trim() ||
-            nextTranslations[item.id] !== undefined
-          ) {
-            throw new Error("Орчуулгын хариу буруу форматтай байна.");
+          if (error.code === "RATE_LIMITED" && rateLimitWaits < MAX_RATE_LIMIT_WAITS) {
+            rateLimitWaits += 1;
+            attempt -= 1; // waiting out the per-minute limit is not a failed attempt
+            const seconds = Math.min(Math.max(error.retryAfter ?? 30, 5), 90);
+            setMessage(`Gemini-ийн минутын хязгаарт хүрлээ. ${seconds} секунд хүлээгээд үргэлжилнэ…`);
+            await sleep(seconds * 1000);
+            setMessage("");
+            continue;
           }
-          nextTranslations[item.id] = item.text;
+          throw error;
         }
-        if (Object.keys(nextTranslations).length !== inputCues.length) {
-          throw new Error("Орчуулгын мөр дутуу байна.");
-        }
+        const nextTranslations: Record<number, string> = {};
+        for (const item of result) nextTranslations[item.id] = item.text;
         setTranslations((previous) => ({ ...previous, ...nextTranslations }));
         setBatches((previous) =>
           previous.map((item) =>
@@ -173,6 +173,10 @@ export default function Home() {
       setMessage("Эхлээд хадмал файл сонгоно уу.");
       return;
     }
+    if (!apiKey.trim()) {
+      setMessage("Эхлээд Gemini API түлхүүрээ оруулна уу.");
+      return;
+    }
     const nextBatches: TranslationBatch[] = [];
     for (let start = 0; start < cues.length; start += BATCH_SIZE) {
       nextBatches.push({
@@ -182,42 +186,37 @@ export default function Home() {
         status: "pending",
       });
     }
-    setBusy(true);
     setMessage("");
     setTranslations({});
     setBatches(nextBatches);
-    for (const batch of nextBatches) {
+    await runBatches(nextBatches);
+  }
+
+  // Translates the given batches in order, stopping at the first one that fails.
+  async function runBatches(queue: TranslationBatch[]) {
+    setBusy(true);
+    for (const batch of queue) {
       setBatches((previous) =>
         previous.map((item) =>
-          item.number === batch.number ? { ...item, status: "translating" } : item,
+          item.number === batch.number
+            ? { ...item, status: "translating", error: undefined }
+            : item,
         ),
       );
-      const translated = await translateBatch(batch);
-      if (!translated) {
-        setBatches((previous) =>
-          previous.map((item) =>
-            item.number === batch.number
-              ? { ...item, status: "error" }
-              : item,
-          ),
-        );
-        break;
-      }
+      if (!(await translateBatch(batch))) break;
     }
     setBusy(false);
   }
 
+  // Retries a failed batch, then carries on with the batches that never ran.
   async function retryBatch(number: number) {
-    const batch = batches.find((item) => item.number === number);
-    if (!batch || busy) return;
-    setBusy(true);
-    setBatches((previous) =>
-      previous.map((item) =>
-        item.number === number ? { ...item, status: "translating", error: undefined } : item,
-      ),
+    if (busy) return;
+    const queue = batches.filter(
+      (item) =>
+        item.number === number || (item.number > number && item.status === "pending"),
     );
-    await translateBatch(batch);
-    setBusy(false);
+    if (!queue.length) return;
+    await runBatches(queue);
   }
 
   function downloadSrt() {
@@ -289,6 +288,30 @@ export default function Home() {
           </div>
 
           <div className="mt-6 grid gap-5 sm:grid-cols-2">
+            <label className="block text-sm font-semibold">
+              Gemini API түлхүүр
+              <input
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                value={apiKey}
+                onChange={(event) => updateApiKey(event.target.value)}
+                placeholder="AIza..."
+                className="mt-2 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-3 font-normal outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100"
+              />
+              <span className="mt-1.5 block text-xs font-normal text-stone-500">
+                Үнэгүй түлхүүр:{" "}
+                <a
+                  href="https://aistudio.google.com/apikey"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="underline"
+                >
+                  aistudio.google.com/apikey
+                </a>
+                . Зөвхөн энэ хөтөчид хадгалагдана.
+              </span>
+            </label>
             <label className="block text-sm font-semibold">
               Орчуулгын өнгө
               <select
@@ -418,7 +441,7 @@ export default function Home() {
         )}
 
         <p className="mt-6 text-center text-xs leading-5 text-stone-500">
-          Файлын агуулгыг зөвхөн орчуулгын хүсэлтээр серверт илгээнэ.
+          Хадмалын текстийг зөвхөн орчуулгын үед Google Gemini руу шууд илгээнэ. Өөр серверт хадгалахгүй.
         </p>
       </div>
     </main>

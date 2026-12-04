@@ -1,4 +1,6 @@
-export const CLAUDE_MODEL = "claude-sonnet-4-20250514";
+// Free-tier Gemini model. "-latest" follows Google's newest Flash-Lite, so it won't go stale.
+// Flash-Lite has the largest free daily quota; "gemini-flash-latest" is better but allows far fewer requests a day.
+export const DEFAULT_GEMINI_MODEL = "gemini-flash-lite-latest";
 
 export type TranslationTone = "softened" | "faithful";
 
