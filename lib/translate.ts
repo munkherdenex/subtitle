@@ -1,7 +1,7 @@
 import {
   buildSystemPrompt,
   buildUserMessage,
-  DEFAULT_GEMINI_MODEL,
+  PRIMARY_GEMINI_MODEL,
 } from "./prompt";
 
 export interface TranslationCue {
@@ -42,6 +42,9 @@ export class TranslationError extends Error {
   }
 }
 
+// A full batch from the primary model can take a minute or more when Google is busy.
+const REQUEST_TIMEOUT_MS = 180_000;
+
 function parseRetryDelaySeconds(detail: string): number | undefined {
   const match = detail.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/);
   return match ? Math.ceil(Number(match[1])) : undefined;
@@ -55,14 +58,17 @@ async function callGemini(options: TranslateOptions, cues: TranslationCue[]): Pr
       "MISSING_API_KEY",
     );
   }
-  const model = options.model?.trim() || DEFAULT_GEMINI_MODEL;
+  const model = options.model?.trim() || PRIMARY_GEMINI_MODEL;
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   let response: Response;
   try {
     response = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
       {
         method: "POST",
+        signal: controller.signal,
         headers: {
           "Content-Type": "application/json",
           "x-goog-api-key": apiKey,
@@ -95,11 +101,16 @@ async function callGemini(options: TranslateOptions, cues: TranslationCue[]): Pr
       },
     );
   } catch {
+    clearTimeout(timer);
+    if (controller.signal.aborted) {
+      throw new TranslationError("Gemini удаан хариу өгөхгүй байна.", "OVERLOADED", 10);
+    }
     throw new TranslationError(
       "Gemini-тэй холбогдож чадсангүй. Интернэт холболтоо шалгана уу.",
       "NETWORK",
     );
   }
+  clearTimeout(timer);
 
   if (!response.ok) {
     const detail = await response.text();

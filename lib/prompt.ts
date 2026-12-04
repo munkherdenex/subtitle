@@ -1,6 +1,7 @@
-// Free-tier Gemini model. "-latest" follows Google's newest Flash-Lite, so it won't go stale.
-// Flash-Lite has the largest free daily quota; "gemini-flash-latest" is better but allows far fewer requests a day.
-export const DEFAULT_GEMINI_MODEL = "gemini-flash-lite-latest";
+// Free-tier Gemini models. The primary model translates idioms and long sentences far better;
+// the fallback (largest free daily quota) is used only when the primary is out of quota or overloaded.
+export const PRIMARY_GEMINI_MODEL = "gemini-3.5-flash";
+export const FALLBACK_GEMINI_MODEL = "gemini-flash-lite-latest";
 
 export function buildSystemPrompt(): string {
   return `You are a professional subtitle translator from English into Mongolian (Cyrillic script). You translate movie and TV subtitles for Mongolian viewers.
@@ -13,6 +14,7 @@ Rules:
 - Translate idioms, slang and jokes into equivalent Mongolian expressions, never literally.
 - Each subtitle: at most 2 lines, about 42 characters per line. Use \\n for a line break.
 - Preserve every formatting marker exactly as provided.
+- Do not add ellipses ("...") or other punctuation the original does not have; if a sentence continues in the next subtitle, end this one the way the original does.
 - Translate swearing, insults, sexual and crude language with the same strength as the original. Never soften, censor or omit it. Use common, real Mongolian swear words and slang a native speaker would actually say (e.g. новш, хараал идсэн, бөгс, ам аа тат); never invent strange phrases, and never translate word-for-word.
 - Return ONLY valid JSON: {"translations":[{"id":number,"text":string}]} with exactly one entry per input id. No explanations.`;
 }

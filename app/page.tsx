@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, DragEvent } from "react";
 import { parseSrt, serializeSrt, type SubtitleCue } from "@/lib/srt";
-import { translateCues, TranslationError } from "@/lib/translate";
+import { FALLBACK_GEMINI_MODEL, PRIMARY_GEMINI_MODEL } from "@/lib/prompt";
+import { translateCues, TranslationError, type TranslationCue } from "@/lib/translate";
 
 const BATCH_SIZE = 60;
 
@@ -15,23 +16,40 @@ interface TranslationBatch {
   error?: string;
 }
 
-// Errors that retrying right away cannot fix.
-const FATAL_CODES = new Set<string>([
-  "MISSING_API_KEY",
-  "INVALID_API_KEY",
-  "DAILY_LIMIT",
-  "MODEL_NOT_FOUND",
-]);
-const MAX_RATE_LIMIT_WAITS = 10;
-// The key lives only in this browser's localStorage; it is never part of the site or repo.
+interface SavedJob {
+  fileName: string;
+  cues: SubtitleCue[];
+  translations: Record<number, string>;
+  movieContext: string;
+}
+
+const MAX_WAITS = 10;
+// After this many busy/timeout answers in a row, the primary model hands the batch to the fallback.
+const PRIMARY_BUSY_LIMIT = 2;
+// Saved only in this browser's localStorage; never part of the site or repo.
 const API_KEY_STORAGE = "subtitle.geminiApiKey";
+const JOB_STORAGE = "subtitle.job";
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function getBatchCues(cues: SubtitleCue[], start: number): SubtitleCue[] {
-  return cues.slice(start, start + BATCH_SIZE);
+function buildBatches(
+  cues: SubtitleCue[],
+  translations: Record<number, string>,
+): TranslationBatch[] {
+  const batches: TranslationBatch[] = [];
+  for (let start = 0; start < cues.length; start += BATCH_SIZE) {
+    const batchCues = cues.slice(start, start + BATCH_SIZE);
+    const done = batchCues.every((_, offset) => translations[start + offset] !== undefined);
+    batches.push({
+      number: batches.length + 1,
+      start,
+      cues: batchCues,
+      status: done ? "done" : "pending",
+    });
+  }
+  return batches;
 }
 
 export default function Home() {
@@ -40,20 +58,65 @@ export default function Home() {
   const [batches, setBatches] = useState<TranslationBatch[]>([]);
   const [translations, setTranslations] = useState<Record<number, string>>({});
   const [apiKey, setApiKey] = useState("");
+  const [movieContext, setMovieContext] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [message, setMessage] = useState("");
+  const [restored, setRestored] = useState(false);
+  // Set once the primary model's daily quota is used up; later batches go straight to the fallback.
+  const primaryExhausted = useRef(false);
 
+  // Restore the API key and any unfinished translation saved before a refresh.
   useEffect(() => {
     setApiKey(localStorage.getItem(API_KEY_STORAGE) ?? "");
+    try {
+      const saved = JSON.parse(localStorage.getItem(JOB_STORAGE) ?? "null") as SavedJob | null;
+      if (saved?.cues?.length) {
+        setFileName(saved.fileName);
+        setCues(saved.cues);
+        setTranslations(saved.translations ?? {});
+        setMovieContext(saved.movieContext ?? "");
+        const restoredBatches = buildBatches(saved.cues, saved.translations ?? {});
+        if (Object.keys(saved.translations ?? {}).length) setBatches(restoredBatches);
+        const remaining = restoredBatches.filter((batch) => batch.status !== "done").length;
+        if (remaining && Object.keys(saved.translations ?? {}).length) {
+          setMessage(`Өмнөх орчуулга сэргээгдлээ. «Үргэлжлүүлэх» дарж үлдсэн ${remaining} багцыг орчуулна уу.`);
+        }
+      }
+    } catch {
+      localStorage.removeItem(JOB_STORAGE);
+    }
+    setRestored(true);
   }, []);
+
+  // Save progress after every change so a refresh or closed tab loses nothing.
+  useEffect(() => {
+    if (!restored) return;
+    try {
+      if (cues.length) {
+        const job: SavedJob = { fileName, cues, translations, movieContext };
+        localStorage.setItem(JOB_STORAGE, JSON.stringify(job));
+      } else {
+        localStorage.removeItem(JOB_STORAGE);
+      }
+    } catch {
+      // Storage full or unavailable: translation still works, it just can't resume.
+    }
+  }, [restored, fileName, cues, translations, movieContext]);
+
+  // Warn before leaving while a batch is in flight (its progress would be lost).
+  useEffect(() => {
+    if (!busy) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [busy]);
 
   function updateApiKey(value: string) {
     setApiKey(value);
     if (value.trim()) localStorage.setItem(API_KEY_STORAGE, value.trim());
     else localStorage.removeItem(API_KEY_STORAGE);
   }
-  const [movieContext, setMovieContext] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [dragging, setDragging] = useState(false);
-  const [message, setMessage] = useState("");
 
   const completedCount = useMemo(
     () => batches.filter((batch) => batch.status === "done").length,
@@ -61,6 +124,7 @@ export default function Home() {
   );
   const hasTranslations = Object.keys(translations).length > 0;
   const allDone = batches.length > 0 && completedCount === batches.length;
+  const canResume = !busy && batches.length > 0 && !allDone;
 
   async function readFile(file: File) {
     const lowerName = file.name.toLowerCase();
@@ -106,8 +170,18 @@ export default function Home() {
     if (file) void readFile(file);
   }
 
+  function setBatchStatus(number: number, status: TranslationBatch["status"], error?: string) {
+    setBatches((previous) =>
+      previous.map((item) => (item.number === number ? { ...item, status, error } : item)),
+    );
+  }
+
+  /**
+   * Translates one batch with the primary model, falling back to the lighter model when the
+   * primary is out of daily quota, missing, or keeps timing out. Waits out temporary limits.
+   */
   async function translateBatch(batch: TranslationBatch): Promise<boolean> {
-    const inputCues = batch.cues.map((cue, offset) => ({
+    const inputCues: TranslationCue[] = batch.cues.map((cue, offset) => ({
       id: batch.start + offset,
       text: cue.text,
     }));
@@ -115,57 +189,67 @@ export default function Home() {
       .slice(Math.max(0, batch.start - 8), batch.start)
       .map((cue) => cue.text);
     let lastError = "Багцыг орчуулахад алдаа гарлаа.";
-    let rateLimitWaits = 0;
+    let waits = 0;
+    let primaryBusy = 0;
+    let badResponses = 0;
 
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    while (waits <= MAX_WAITS && badResponses < 2) {
+      const useFallback = primaryExhausted.current || primaryBusy >= PRIMARY_BUSY_LIMIT;
+      const model = useFallback ? FALLBACK_GEMINI_MODEL : PRIMARY_GEMINI_MODEL;
       try {
-        let result;
-        try {
-          result = await translateCues({ apiKey, cues: inputCues, context, movieContext });
-        } catch (error) {
-          if (!(error instanceof TranslationError)) throw error;
-          if (FATAL_CODES.has(error.code)) {
-            lastError = error.message;
-            break;
-          }
-          if (
-            (error.code === "RATE_LIMITED" || error.code === "OVERLOADED") &&
-            rateLimitWaits < MAX_RATE_LIMIT_WAITS
-          ) {
-            rateLimitWaits += 1;
-            attempt -= 1; // waiting out a temporary limit is not a failed attempt
+        const result = await translateCues({
+          apiKey,
+          model,
+          cues: inputCues,
+          context,
+          movieContext,
+        });
+        const nextTranslations: Record<number, string> = {};
+        for (const item of result) nextTranslations[item.id] = item.text;
+        setTranslations((previous) => ({ ...previous, ...nextTranslations }));
+        setBatchStatus(batch.number, "done");
+        return true;
+      } catch (error) {
+        if (!(error instanceof TranslationError)) {
+          lastError = error instanceof Error ? error.message : lastError;
+          badResponses += 1;
+          continue;
+        }
+        lastError = error.message;
+        switch (error.code) {
+          case "MISSING_API_KEY":
+          case "INVALID_API_KEY":
+            setBatchStatus(batch.number, "error", lastError);
+            return false;
+          case "DAILY_LIMIT":
+          case "MODEL_NOT_FOUND":
+            if (useFallback) {
+              setBatchStatus(batch.number, "error", lastError);
+              return false;
+            }
+            primaryExhausted.current = true;
+            setMessage("Үндсэн загварын өнөөдрийн хязгаар дууссан тул нөөц загвараар үргэлжлүүлж байна.");
+            continue;
+          case "OVERLOADED":
+          case "RATE_LIMITED": {
+            if (error.code === "OVERLOADED" && !useFallback) primaryBusy += 1;
+            if (error.code === "OVERLOADED" && primaryBusy >= PRIMARY_BUSY_LIMIT && !useFallback) {
+              continue; // hand this batch to the fallback model right away
+            }
+            waits += 1;
             const seconds = Math.min(Math.max(error.retryAfter ?? 30, 5), 90);
             setMessage(`${error.message} ${seconds} секунд хүлээгээд үргэлжилнэ…`);
             await sleep(seconds * 1000);
             setMessage("");
             continue;
           }
-          throw error;
+          default:
+            badResponses += 1;
         }
-        const nextTranslations: Record<number, string> = {};
-        for (const item of result) nextTranslations[item.id] = item.text;
-        setTranslations((previous) => ({ ...previous, ...nextTranslations }));
-        setBatches((previous) =>
-          previous.map((item) =>
-            item.number === batch.number
-              ? { ...item, status: "done", error: undefined }
-              : item,
-          ),
-        );
-        return true;
-      } catch (error) {
-        lastError =
-          error instanceof Error ? error.message : "Сүлжээний алдаа гарлаа.";
       }
     }
 
-    setBatches((previous) =>
-      previous.map((item) =>
-        item.number === batch.number
-          ? { ...item, status: "error", error: lastError }
-          : item,
-      ),
-    );
+    setBatchStatus(batch.number, "error", lastError);
     return false;
   }
 
@@ -178,15 +262,7 @@ export default function Home() {
       setMessage("Эхлээд Gemini API түлхүүрээ оруулна уу.");
       return;
     }
-    const nextBatches: TranslationBatch[] = [];
-    for (let start = 0; start < cues.length; start += BATCH_SIZE) {
-      nextBatches.push({
-        number: nextBatches.length + 1,
-        start,
-        cues: getBatchCues(cues, start),
-        status: "pending",
-      });
-    }
+    const nextBatches = buildBatches(cues, {});
     setMessage("");
     setTranslations({});
     setBatches(nextBatches);
@@ -197,27 +273,21 @@ export default function Home() {
   async function runBatches(queue: TranslationBatch[]) {
     setBusy(true);
     for (const batch of queue) {
-      setBatches((previous) =>
-        previous.map((item) =>
-          item.number === batch.number
-            ? { ...item, status: "translating", error: undefined }
-            : item,
-        ),
-      );
+      setBatchStatus(batch.number, "translating");
       if (!(await translateBatch(batch))) break;
     }
     setBusy(false);
   }
 
-  // Retries a failed batch, then carries on with the batches that never ran.
-  async function retryBatch(number: number) {
+  // Continues with every batch that is not finished yet (after an error, a refresh, or the next day).
+  async function resume() {
     if (busy) return;
-    const queue = batches.filter(
-      (item) =>
-        item.number === number || (item.number > number && item.status === "pending"),
-    );
-    if (!queue.length) return;
-    await runBatches(queue);
+    if (!apiKey.trim()) {
+      setMessage("Эхлээд Gemini API түлхүүрээ оруулна уу.");
+      return;
+    }
+    setMessage("");
+    await runBatches(batches.filter((batch) => batch.status !== "done"));
   }
 
   function downloadSrt() {
@@ -326,14 +396,37 @@ export default function Home() {
           </div>
 
           <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:items-center">
-            <button
-              type="button"
-              disabled={!cues.length || busy}
-              onClick={() => void translateAll()}
-              className="inline-flex min-h-12 items-center justify-center rounded-xl bg-emerald-700 px-6 py-3 font-semibold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:bg-stone-300"
-            >
-              {busy ? "Орчуулж байна…" : "Орчуулах"}
-            </button>
+            {canResume ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void resume()}
+                  className="inline-flex min-h-12 items-center justify-center rounded-xl bg-emerald-700 px-6 py-3 font-semibold text-white transition hover:bg-emerald-800"
+                >
+                  Үргэлжлүүлэх
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (window.confirm("Одоогийн орчуулгыг устгаад эхнээс нь орчуулах уу?")) {
+                      void translateAll();
+                    }
+                  }}
+                  className="inline-flex min-h-12 items-center justify-center rounded-xl border border-stone-300 px-6 py-3 font-semibold transition hover:bg-stone-50"
+                >
+                  Эхнээс нь орчуулах
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                disabled={!cues.length || busy}
+                onClick={() => void translateAll()}
+                className="inline-flex min-h-12 items-center justify-center rounded-xl bg-emerald-700 px-6 py-3 font-semibold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:bg-stone-300"
+              >
+                {busy ? "Орчуулж байна…" : "Орчуулах"}
+              </button>
+            )}
             {hasTranslations && (
               <button
                 type="button"
@@ -383,7 +476,7 @@ export default function Home() {
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => void retryBatch(batch.number)}
+                          onClick={() => void resume()}
                           className="self-start font-semibold underline disabled:opacity-50 sm:self-auto"
                         >
                           Дахин оролдох
