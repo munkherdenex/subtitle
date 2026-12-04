@@ -2,7 +2,6 @@ import {
   buildSystemPrompt,
   buildUserMessage,
   DEFAULT_GEMINI_MODEL,
-  type TranslationTone,
 } from "./prompt";
 
 export interface TranslationCue {
@@ -14,7 +13,6 @@ export interface TranslateOptions {
   apiKey: string;
   cues: TranslationCue[];
   context: string[];
-  tone: TranslationTone;
   movieContext: string;
   model?: string;
 }
@@ -28,6 +26,7 @@ export type TranslationErrorCode =
   | "MISSING_API_KEY"
   | "INVALID_API_KEY"
   | "RATE_LIMITED"
+  | "OVERLOADED"
   | "DAILY_LIMIT"
   | "MODEL_NOT_FOUND"
   | "BAD_RESPONSE"
@@ -69,7 +68,7 @@ async function callGemini(options: TranslateOptions, cues: TranslationCue[]): Pr
           "x-goog-api-key": apiKey,
         },
         body: JSON.stringify({
-          systemInstruction: { parts: [{ text: buildSystemPrompt(options.tone) }] },
+          systemInstruction: { parts: [{ text: buildSystemPrompt() }] },
           contents: [
             {
               role: "user",
@@ -85,6 +84,13 @@ async function callGemini(options: TranslateOptions, cues: TranslationCue[]): Pr
             },
           ],
           generationConfig: { responseMimeType: "application/json" },
+          // Movie dialogue is often profane; don't let the default filters block faithful translations.
+          safetySettings: [
+            "HARM_CATEGORY_HARASSMENT",
+            "HARM_CATEGORY_HATE_SPEECH",
+            "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+            "HARM_CATEGORY_DANGEROUS_CONTENT",
+          ].map((category) => ({ category, threshold: "BLOCK_NONE" })),
         }),
       },
     );
@@ -110,6 +116,9 @@ async function callGemini(options: TranslateOptions, cues: TranslationCue[]): Pr
         parseRetryDelaySeconds(detail) ?? 30,
       );
     }
+    if (response.status === 503 || response.status === 500) {
+      throw new TranslationError("Gemini түр ачаалалтай байна.", "OVERLOADED", 20);
+    }
     if (
       response.status === 401 ||
       response.status === 403 ||
@@ -130,8 +139,22 @@ async function callGemini(options: TranslateOptions, cues: TranslationCue[]): Pr
   }
 
   const payload = (await response.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
+    promptFeedback?: { blockReason?: string };
+    candidates?: Array<{
+      finishReason?: string;
+      content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+    }>;
   };
+  const finishReason = payload.candidates?.[0]?.finishReason;
+  if (
+    payload.promptFeedback?.blockReason ||
+    (finishReason && /SAFETY|PROHIBITED|BLOCKLIST|SPII/.test(finishReason))
+  ) {
+    throw new TranslationError(
+      "Google энэ хэсгийн агуулгыг хориглосон тул орчуулсангүй. Дахин оролдоно уу.",
+      "BAD_RESPONSE",
+    );
+  }
   const text = (payload.candidates?.[0]?.content?.parts ?? [])
     .filter((part) => !part.thought && typeof part.text === "string")
     .map((part) => part.text)

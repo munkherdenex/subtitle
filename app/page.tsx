@@ -3,7 +3,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ChangeEvent, DragEvent } from "react";
 import { parseSrt, serializeSrt, type SubtitleCue } from "@/lib/srt";
-import type { TranslationTone } from "@/lib/prompt";
 import { translateCues, TranslationError } from "@/lib/translate";
 
 const BATCH_SIZE = 60;
@@ -40,7 +39,6 @@ export default function Home() {
   const [cues, setCues] = useState<SubtitleCue[]>([]);
   const [batches, setBatches] = useState<TranslationBatch[]>([]);
   const [translations, setTranslations] = useState<Record<number, string>>({});
-  const [tone, setTone] = useState<TranslationTone>("softened");
   const [apiKey, setApiKey] = useState("");
 
   useEffect(() => {
@@ -123,18 +121,21 @@ export default function Home() {
       try {
         let result;
         try {
-          result = await translateCues({ apiKey, cues: inputCues, context, tone, movieContext });
+          result = await translateCues({ apiKey, cues: inputCues, context, movieContext });
         } catch (error) {
           if (!(error instanceof TranslationError)) throw error;
           if (FATAL_CODES.has(error.code)) {
             lastError = error.message;
             break;
           }
-          if (error.code === "RATE_LIMITED" && rateLimitWaits < MAX_RATE_LIMIT_WAITS) {
+          if (
+            (error.code === "RATE_LIMITED" || error.code === "OVERLOADED") &&
+            rateLimitWaits < MAX_RATE_LIMIT_WAITS
+          ) {
             rateLimitWaits += 1;
-            attempt -= 1; // waiting out the per-minute limit is not a failed attempt
+            attempt -= 1; // waiting out a temporary limit is not a failed attempt
             const seconds = Math.min(Math.max(error.retryAfter ?? 30, 5), 90);
-            setMessage(`Gemini-ийн минутын хязгаарт хүрлээ. ${seconds} секунд хүлээгээд үргэлжилнэ…`);
+            setMessage(`${error.message} ${seconds} секунд хүлээгээд үргэлжилнэ…`);
             await sleep(seconds * 1000);
             setMessage("");
             continue;
@@ -288,7 +289,7 @@ export default function Home() {
           </div>
 
           <div className="mt-6 grid gap-5 sm:grid-cols-2">
-            <label className="block text-sm font-semibold">
+            <label className="block text-sm font-semibold sm:col-span-2">
               Gemini API түлхүүр
               <input
                 type="password"
@@ -300,7 +301,7 @@ export default function Home() {
                 className="mt-2 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-3 font-normal outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100"
               />
               <span className="mt-1.5 block text-xs font-normal text-stone-500">
-                Үнэгүй түлхүүр:{" "}
+                Түлхүүр байхгүй бол{" "}
                 <a
                   href="https://aistudio.google.com/apikey"
                   target="_blank"
@@ -308,20 +309,9 @@ export default function Home() {
                   className="underline"
                 >
                   aistudio.google.com/apikey
-                </a>
-                . Зөвхөн энэ хөтөчид хадгалагдана.
+                </a>{" "}
+                хаягаас үнэгүй аваарай. Түлхүүр зөвхөн таны хөтөч дээр хадгалагдах тул өөр хэн ч харахгүй.
               </span>
-            </label>
-            <label className="block text-sm font-semibold">
-              Орчуулгын өнгө
-              <select
-                value={tone}
-                onChange={(event) => setTone(event.target.value as TranslationTone)}
-                className="mt-2 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-3 font-normal outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100"
-              >
-                <option value="softened">Зөөлрүүлсэн — бүдүүлэг үгийг аядуулах</option>
-                <option value="faithful">Үнэнч — эхийн хүч, өнгийг хадгалах</option>
-              </select>
             </label>
             <label className="block text-sm font-semibold sm:col-span-2">
               Киноны тухай нэмэлт мэдээлэл <span className="font-normal text-stone-500">(заавал биш)</span>
